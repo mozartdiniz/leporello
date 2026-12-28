@@ -487,6 +487,9 @@ impl ICloudClient {
         set("X-Apple-OAuth-Response-Mode", "web_message");
         set("X-Apple-OAuth-Response-Type", "code");
         set("X-Apple-OAuth-State", &self.state.client_id);
+        // Since about 2026-12-11 Apple answers 503 to signin/init without this;
+        // it carries the same value as the state.
+        set("X-Apple-Frame-Id", &self.state.client_id);
         set("X-Apple-Widget-Key", WIDGET_KEY);
         if let Some(v) = &self.state.scnt {
             set("scnt", v);
