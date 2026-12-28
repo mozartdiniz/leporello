@@ -299,8 +299,9 @@ impl ICloudClient {
             return Err(Error::Protocol(format!("2FA options returned {status}")));
         }
         // Lenient: the code may still have been pushed even if this isn't JSON.
-        let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let phones = data["trustedPhoneNumbers"]
+        // Apple moved the phones (seen 2026-12-28), and may answer a page with the JSON inside.
+        let list = phones_in(&text);
+        let phones = list
             .as_array()
             .into_iter()
             .flatten()
@@ -357,6 +358,14 @@ impl ICloudClient {
         self.capture_headers(&resp);
         match resp.status() {
             s if s.is_success() => {}
+            // Apple may take the code and still answer 409; the body says which.
+            StatusCode::CONFLICT => {
+                let body: Value = serde_json::from_str(&resp.text().await?).unwrap_or(Value::Null);
+                if body["securityCode"]["valid"] != true {
+                    return Err(Error::BadCode);
+                }
+            }
+            StatusCode::PRECONDITION_FAILED if resp.headers().contains_key("X-Apple-Repair-Session-Token") => {}
             StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => return Err(Error::BadCode),
             s => return Err(Error::Protocol(format!("securitycode returned {s}"))),
         }
@@ -522,6 +531,38 @@ impl ICloudClient {
         if let Some(v) = get("scnt") {
             self.state.scnt = Some(v);
         }
+    }
+}
+
+/// The account's phones, wherever Apple put them in its answer: at the top, inside another object, or in the page's own JSON.
+fn phones_in(text: &str) -> Value {
+    const KEY: &str = "\"trustedPhoneNumbers\"";
+    for (at, _) in text.match_indices(KEY) {
+        let rest = text[at + KEY.len()..].trim_start().trim_start_matches(':').trim_start();
+        if let Some(Ok(v)) = serde_json::Deserializer::from_str(rest).into_iter::<Value>().next() {
+            if v.as_array().is_some_and(|a| !a.is_empty()) {
+                return v;
+            }
+        }
+    }
+    Value::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::phones_in;
+
+    #[test]
+    fn phones_wherever_they_are() {
+        let list = r#"[{"id":3,"numberWithDialCode":"+44 ••••• ••••12","pushMode":"sms"}]"#;
+        for text in [
+            format!(r#"{{"trustedPhoneNumbers":{list}}}"#),
+            format!(r#"{{"direct":{{"twoSV":{{"trustedPhoneNumbers":[],"bridgeInitiateData":{{"phoneNumberVerification":{{"trustedPhoneNumbers" : {list}}}}}}}}}}}"#),
+            format!(r#"<html><script class="boot_args">{{"direct":{{"twoSV":{{"phoneNumberVerification":{{"trustedPhoneNumbers":{list},"x":1}}}}}}}}</script></html>"#),
+        ] {
+            assert_eq!(phones_in(&text)[0]["id"], 3, "{text}");
+        }
+        assert!(phones_in("<html>nothing</html>").is_null());
     }
 }
 
